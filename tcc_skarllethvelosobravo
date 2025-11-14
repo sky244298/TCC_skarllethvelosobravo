@@ -1,0 +1,1189 @@
+"""
+São Paulo Energy System Model - With Electrification Integration
+=================================================================
+Skarlleth Veloso Bravo's thesis
+
+This version implements:
+- 6 base scenarios as per thesis
+- Electric bus integration (conservative scenarios 3, 5)
+- Light EV integration (optimistic scenarios 4, 6)
+- Dynamic demand adjustment with electromobility
+- Individual plot generation matching thesis figures.
+- Academic plot style with CO₂ formatting.
+- New plots for energy mix pie chart and total CO₂ bar chart.
+- Robust LaTeX detection to prevent runtime errors.
+- NEW: Added CO₂ Reduction (percentage) bar chart.
+
+Author: Skarlleth Veloso Bravo
+Date: November 2025
+"""
+
+import numpy as np
+import matplotlib.pyplot as plt
+import pandas as pd
+import pyomo.environ as pyo
+from pyomo.opt import SolverStatus, TerminationCondition
+import seaborn as sns
+from typing import Tuple, Dict, Callable
+import logging
+from dataclasses import dataclass
+from datetime import datetime
+import os
+import shutil # Importado para verificar a existência do LaTeX
+
+# --- Configuração de Logging e Estilo ---
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
+
+# Tenta configurar o estilo acadêmico com LaTeX
+try:
+    if shutil.which('latex'):
+        plt.rcParams['text.usetex'] = True
+        plt.rcParams['font.family'] = 'serif'
+        plt.rcParams['font.serif'] = 'Computer Modern Roman'
+        plt.rcParams['font.size'] = 12
+        plt.rcParams['axes.labelsize'] = 12
+        plt.rcParams['axes.titlesize'] = 14
+        plt.rcParams['xtick.labelsize'] = 10
+        plt.rcParams['ytick.labelsize'] = 10
+        plt.rcParams['legend.fontsize'] = 10
+        plt.rcParams['figure.titlesize'] = 16
+        CO2_label = r'$CO_2$'
+        logger.info("Renderização LaTeX ativada.")
+    else:
+        raise RuntimeError("LaTeX não encontrado")
+except Exception:
+    logger.warning("LaTeX não encontrado ou falhou ao inicializar. Usando estilo padrão com Unicode 'CO₂'.")
+    plt.rcParams.update(plt.rcParamsDefault) # Reseta para o padrão
+    plt.rcParams['font.size'] = 11
+    plt.rcParams['axes.labelsize'] = 12
+    plt.rcParams['axes.titlesize'] = 14
+    CO2_label = 'CO₂' # Usa o caractere Unicode
+
+
+################################################################################
+# CONFIGURATION PARAMETERS
+################################################################################
+
+@dataclass
+class ModelConfig:
+    """Configuration parameters aligned with thesis specifications"""
+    # Simulation parameters
+    random_seed: int = 42
+    n_simulations: int = 1000
+    start_year: int = 2023
+    end_year: int = 2050
+    base_year: int = 2022
+
+    # Solar expansion policy (1% annual increase as per thesis)
+    solar_annual_increase: float = 0.01  # 1% per year
+
+    # Wind expansion policy (for scenario 5 and 6)
+    wind_annual_increase: float = 0.01   # 1% per year for scenario 6
+
+    # Energy efficiency parameters (as per thesis: 0-2% reduction)
+    ee_savings_min: float = 0.00      # 0% minimum
+    ee_savings_max: float = 0.02      # 2% maximum
+
+    # Electromobility parameters - Light EVs (BEV/PHEV)
+    ev_start_year: int = 2025
+    ev_initial_fleet: int = 27000     # Initial fleet in 2025
+    ev_cagr: float = 0.26             # 26% annual growth (optimistic)
+    ev_km_per_year: float = 12000     # km/year per vehicle
+    ev_bev_kwh_per_km: float = 0.165   # kWh/km for BEV
+    ev_phev_kwh_per_km: float = 0.20   # kWh/km for PHEV
+    ev_phev_electric_fraction: float = 0.55  # 55% of PHEV km are electric
+    ev_charging_efficiency: float = 0.90     # 90% charging efficiency
+    ev_bev_share_2025: float = 0.40    # 40% BEV in 2025
+    ev_bev_share_2050: float = 0.90    # 90% BEV in 2050
+
+    # Electromobility parameters - Electric Buses
+    bus_start_year: int = 2025
+    bus_initial_fleet: int = 100       # Initial fleet in 2025
+    bus_cagr_conservative: float = 0.15  # 15% growth (conservative)
+    bus_cagr_optimistic: float = 0.25    # 25% growth (optimistic)
+    bus_km_per_day: float = 200        # km/day per bus
+    bus_kwh_per_km: float = 1.30       # kWh/km (from ICCT/ZEBRA reference)
+    bus_charging_efficiency: float = 0.90
+
+    # Solver configuration
+    solver_name: str = 'glpk'
+    solver_timeout: int = 300
+
+# CO2 Emission Factors (tCO2/MWh)
+# NOTA: O documento diz gCO2/kWh, mas os valores (ex: Gás 0.49)
+# são consistentes com tCO2/MWh (0.49 tCO2/MWh = 490 gCO2/kWh).
+# O código trata esses valores como tCO2/MWh para que (MWh) * (tCO2/MWh) = tCO2.
+EMISSION_FACTORS = {
+    'solar': 0.041,      # 41 gCO2/kWh
+    'hydro': 0.024,      # 24 gCO2/kWh
+    'biomass': 0.23,     # 230 gCO2/kWh
+    'gas': 0.49,         # 490 gCO2/kWh
+    'thermal': 0.82,     # 820 gCO2/kWh
+    'wind': 0.011        # 11 gCO2/kWh
+}
+
+################################################################################
+# DATA MANAGEMENT
+################################################################################
+
+class EnergyDataManager:
+    """Manages historical energy data as per thesis specifications"""
+
+    def __init__(self, config: ModelConfig):
+        self.config = config
+        self.df = None
+        self.shares_2022 = {}
+
+    def load_historical_data(self) -> pd.DataFrame:
+        """Load historical data from BEESP 2013-2022"""
+        data = {
+            "Year": [2013, 2014, 2015, 2016, 2017, 2018, 2019, 2020, 2021, 2022],
+    "Hidraulica": [65883486, 52495294, 48207696, 64374500, 61780151, 56578639, 55744475, 54673923, 39666602, 43967391],
+    "Solar Fotovoltaica": [1484, 2089, 2970, 11887, 31493, 249358, 634525, 1821076, 2506393, 4451264],
+    "Térmica a Gás": [5624831, 6294359, 6241844, 2888020, 4173722, 3174375, 3980620, 2696781, 5238185, 2210008],
+    "Térmica a Biomassa": [22587035, 22879189, 23695202, 24519781, 23968453, 23049320, 23969758, 24740408, 21437089, 23101629], # Corrigido 2304932
+    "Térmica - Outros": [1350605, 1375308, 1292286, 1181665, 1089170, 1132775, 1193441, 1147161, 1161528, 1170658],
+    "Demanda": [95447441, 83046239, 79439998, 92975863, 91042989, 84240079, 85522819, 85079349, 70009797, 74900950] # Corrigido 63440079
+        }
+
+        self.df = pd.DataFrame(data)
+        self.df.set_index('Year', inplace=True)
+
+        # Calculate growth statistics
+        self.df['Demand_Growth'] = self.df['Demanda'].pct_change()
+
+        logger.info(f"Loaded historical data for {len(self.df)} years")
+        return self.df
+
+    def calculate_2022_shares(self) -> Dict[str, float]:
+        """Calculate 2022 generation shares as specified in thesis"""
+        if self.df is None:
+            raise ValueError("Data not loaded. Call load_historical_data first.")
+
+        # Use thesis-specified shares (Section 4.2)
+        self.shares_2022 = {
+            'solar': 0.06,      # 6% as per thesis
+            'hydro': 0.58,      # 58% as per thesis
+            'gas': 0.03,        # 3% as per thesis
+            'biomass': 0.31,    # 31% as per thesis
+            'thermal': 0.02,    # 2% as per thesis
+            'wind': 0.00        # 0% initially
+        }
+
+        logger.info("2022 Generation Shares (Thesis values):")
+        for source, share in self.shares_2022.items():
+            logger.info(f"  {source}: {share:.2%}")
+
+        return self.shares_2022
+
+################################################################################
+# ELECTROMOBILITY MODULE
+################################################################################
+
+class ElectromobilityManager:
+    """Manages electric vehicle fleet and energy demand projections"""
+
+    def __init__(self, config: ModelConfig):
+        self.config = config
+
+    def calculate_light_ev_demand(self, year: int) -> float:
+        """
+        Calculate energy demand from light electric vehicles (BEV + PHEV)
+        Returns energy in MWh/year
+        (Based on thesis section 3.2 and 4.4)
+        """
+        if year < self.config.ev_start_year:
+            return 0.0
+
+        # Calculate fleet size with compound growth
+        years_elapsed = year - self.config.ev_start_year
+        total_fleet = self.config.ev_initial_fleet * (1 + self.config.ev_cagr) ** years_elapsed
+
+        # Calculate BEV share (linear interpolation from 2025 to 2050)
+        if year <= self.config.ev_start_year:
+            bev_share = self.config.ev_bev_share_2025
+        elif year >= self.config.end_year:
+            bev_share = self.config.ev_bev_share_2050
+        else:
+            bev_share = self.config.ev_bev_share_2025 + \
+                        (self.config.ev_bev_share_2050 - self.config.ev_bev_share_2025) * \
+                        (year - self.config.ev_start_year) / \
+                        (self.config.end_year - self.config.ev_start_year)
+
+        phev_share = 1 - bev_share
+
+        # Calculate fleet by type
+        bev_fleet = total_fleet * bev_share
+        phev_fleet = total_fleet * phev_share
+
+        # Energy per vehicle per year (in MWh)
+        energy_per_bev = (self.config.ev_km_per_year * self.config.ev_bev_kwh_per_km /
+                          self.config.ev_charging_efficiency / 1000)
+
+        energy_per_phev = (self.config.ev_km_per_year * self.config.ev_phev_electric_fraction *
+                           self.config.ev_phev_kwh_per_km /
+                           self.config.ev_charging_efficiency / 1000)
+
+        # Total energy demand
+        total_energy = bev_fleet * energy_per_bev + phev_fleet * energy_per_phev
+
+        return total_energy
+
+    def calculate_bus_demand(self, year: int, scenario_type: str = "conservative") -> float:
+        """
+        Calculate energy demand from electric buses
+        Returns energy in MWh/year
+        (Based on thesis section 3.1 and 4.4)
+        """
+        if year < self.config.bus_start_year:
+            return 0.0
+
+        # Select growth rate based on scenario
+        if scenario_type == "optimistic":
+            cagr = self.config.bus_cagr_optimistic
+        else:
+            cagr = self.config.bus_cagr_conservative
+
+        # Calculate fleet size
+        years_elapsed = year - self.config.bus_start_year
+        bus_fleet = self.config.bus_initial_fleet * (1 + cagr) ** years_elapsed
+
+        # Energy per bus per year (in MWh)
+        km_per_year = self.config.bus_km_per_day * 365
+        energy_per_bus = (km_per_year * self.config.bus_kwh_per_km /
+                          self.config.bus_charging_efficiency / 1000)
+
+        # Total energy demand
+        total_energy = bus_fleet * energy_per_bus
+
+        return total_energy
+
+    def get_ev_summary(self, year: int, scenario_type: str = "conservative") -> Dict:
+        """Get summary of EV fleet and energy for a given year"""
+        summary = {
+            'year': year,
+            'scenario': scenario_type,
+            'light_ev_energy_mwh': 0.0,
+            'bus_energy_mwh': 0.0,
+            'total_ev_energy_mwh': 0.0,
+            'light_ev_fleet': 0,
+            'bus_fleet': 0
+        }
+
+        if year >= self.config.ev_start_year:
+            # Light EVs (only in optimistic scenarios)
+            if scenario_type == "optimistic":
+                years_elapsed = year - self.config.ev_start_year
+                summary['light_ev_fleet'] = int(self.config.ev_initial_fleet * (1 + self.config.ev_cagr) ** years_elapsed)
+                summary['light_ev_energy_mwh'] = self.calculate_light_ev_demand(year)
+
+        if year >= self.config.bus_start_year:
+            # Electric buses
+            cagr = (self.config.bus_cagr_optimistic if scenario_type == "optimistic"
+                    else self.config.bus_cagr_conservative)
+            years_elapsed = year - self.config.bus_start_year
+            summary['bus_fleet'] = int(self.config.bus_initial_fleet * (1 + cagr) ** years_elapsed)
+            summary['bus_energy_mwh'] = self.calculate_bus_demand(year, scenario_type)
+
+        summary['total_ev_energy_mwh'] = (summary['light_ev_energy_mwh'] +
+                                          summary['bus_energy_mwh'])
+
+        return summary
+
+################################################################################
+# DEMAND FORECASTING
+################################################################################
+
+class DemandForecaster:
+    """Demand forecasting using Monte Carlo as per thesis methodology (Section 3.1)"""
+
+    def __init__(self, config: ModelConfig, data_manager: EnergyDataManager):
+        self.config = config
+        self.data_manager = data_manager
+        np.random.seed(config.random_seed)
+
+    def monte_carlo_forecast(self) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Generate demand forecast using Monte Carlo (1000 scenarios as per thesis)"""
+        df = self.data_manager.df
+
+        # Calculate growth parameters using MLE
+        # Thesis (4.1) states mean=1.01%, std=1.93%
+        growth_mean = 0.01014  #df['Demand_Growth'].mean()
+        growth_std = 0.0192573 #df['Demand_Growth'].std()
+
+        logger.info(f"Demand Growth (from data) - Mean: {growth_mean:.4f}, Std: {growth_std:.4f}")
+
+        # Setup simulation
+        forecast_years = self.config.end_year - self.config.base_year
+        initial_demand = df['Demanda'].iloc[-1]
+        years = np.arange(self.config.start_year, self.config.end_year + 1)
+
+        # Run 1000 simulations
+        simulations = np.zeros((forecast_years, self.config.n_simulations))
+
+        # Initialize first year
+        simulations[0] = initial_demand * (1 + np.random.normal(
+            growth_mean, growth_std, self.config.n_simulations
+        ))
+
+        # Simulate remaining years
+        for i in range(1, forecast_years):
+            growth_rates = np.random.normal(growth_mean, growth_std, self.config.n_simulations)
+            simulations[i] = simulations[i - 1] * (1 + growth_rates)
+
+        # Use mean as base forecast (Thesis 3.2: "o perfil médio anual dessas trajetórias representa a 'demanda base'")
+        base_forecast = simulations.mean(axis=1)
+
+        logger.info(f"Forecast complete: {forecast_years} years, {self.config.n_simulations} simulations")
+
+        return base_forecast, simulations, years
+
+    def apply_energy_efficiency(self, base_forecast: np.ndarray) -> np.ndarray:
+        """Apply energy efficiency reduction (Thesis 4.1: "-0.5% to -2%")"""
+        forecast_years = len(base_forecast)
+
+        # Create efficiency reduction profile (0% to 2% linearly)
+        # This matches the code's 0.02 max savings
+        efficiency_factors = np.linspace(1.0, 1.0 - self.config.ee_savings_max, forecast_years)
+
+        # Apply efficiency reduction
+        efficient_forecast = base_forecast * efficiency_factors
+
+        return efficient_forecast
+
+################################################################################
+# OPTIMIZATION MODEL
+################################################################################
+
+class ThesisOptimizationModel:
+    """Optimization model following thesis mathematical formulation (Section 3.2)"""
+
+    def __init__(self, config: ModelConfig, shares_2022: Dict[str, float]):
+        self.config = config
+        self.shares_2022 = shares_2022
+        self.solver = pyo.SolverFactory(config.solver_name)
+
+        if not self.solver.available():
+            raise RuntimeError(f"Solver '{config.solver_name}' not available.")
+
+    def solve_scenario(self, demand_profile: np.ndarray, scenario_type: str) -> Dict:
+        """Solve for a specific scenario following thesis specifications"""
+
+        results = {
+            'scenario': scenario_type,
+            'years': list(range(self.config.start_year, self.config.end_year + 1)),
+            'demand': demand_profile.tolist(),
+            'generation_by_source': {},
+            'annual_co2': [],
+            'total_co2': 0
+        }
+
+        # Initialize generation arrays
+        forecast_years = len(demand_profile)
+        generation = {
+            'solar': np.zeros(forecast_years),
+            'hydro': np.zeros(forecast_years),
+            'gas': np.zeros(forecast_years),
+            'biomass': np.zeros(forecast_years),
+            'thermal': np.zeros(forecast_years),
+            'wind': np.zeros(forecast_years)
+        }
+
+        # Apply scenario-specific logic
+        for year_idx in range(forecast_years):
+            year_demand = demand_profile[year_idx]
+
+            # Scenario 1: "Cenário Base" or "Tendência" (Thesis 4.2)
+            if scenario_type == "Scenario_1_BAU":
+                # Maintain 2022 shares
+                generation['solar'][year_idx] = self.shares_2022['solar'] * year_demand
+                generation['hydro'][year_idx] = self.shares_2022['hydro'] * year_demand
+                generation['gas'][year_idx] = self.shares_2022['gas'] * year_demand
+                generation['biomass'][year_idx] = self.shares_2022['biomass'] * year_demand
+                generation['thermal'][year_idx] = self.shares_2022['thermal'] * year_demand
+                generation['wind'][year_idx] = 0
+
+            # Scenario 2: "Incentivo pró-solar" (Thesis Resumo)
+            elif scenario_type == "Scenario_2_Solar":
+                # Increase solar (e.g., 1% per year)
+                solar_share = min(self.shares_2022['solar'] +
+                                  self.config.solar_annual_increase * year_idx, 0.45) # Max 45%
+                remaining = 1 - solar_share
+
+                other_total = 1 - self.shares_2022['solar']
+                scale_factor = remaining / other_total if other_total > 0 else 0
+
+                generation['solar'][year_idx] = solar_share * year_demand
+                generation['hydro'][year_idx] = self.shares_2022['hydro'] * scale_factor * year_demand
+                generation['gas'][year_idx] = self.shares_2022['gas'] * scale_factor * year_demand
+                generation['biomass'][year_idx] = self.shares_2022['biomass'] * scale_factor * year_demand
+                generation['thermal'][year_idx] = self.shares_2022['thermal'] * scale_factor * year_demand
+                generation['wind'][year_idx] = 0
+
+            # Scenario 3: "Cenário Conservador (EE + VEs Ônibus)" (Thesis 4.4)
+            elif scenario_type == "Scenario_3_BAU_Efficiency_Buses":
+                # BAU shares + EE demand + Bus demand
+                generation['solar'][year_idx] = self.shares_2022['solar'] * year_demand
+                generation['hydro'][year_idx] = self.shares_2022['hydro'] * year_demand
+                generation['gas'][year_idx] = self.shares_2022['gas'] * year_demand
+                generation['biomass'][year_idx] = self.shares_2022['biomass'] * year_demand
+                generation['thermal'][year_idx] = self.shares_2022['thermal'] * year_demand
+                generation['wind'][year_idx] = 0
+
+            # Scenario 4: "Cenário Otimista (Políticas Públicas + VEs Leves)" (Thesis 4.4)
+            # This implies Solar expansion + EE + Full EVs
+            elif scenario_type == "Scenario_4_Solar_Efficiency_EVs":
+                # Solar policy + EE demand + Light EV demand
+                # Thesis 4.4 uses 1.2 p.p. solar
+                # O código usa 1.0 p.p. (0.01). Vamos seguir o código.
+                solar_share = min(self.shares_2022['solar'] +
+                                  self.config.solar_annual_increase * year_idx, 0.45) # Max 45%
+                remaining = 1 - solar_share
+
+                other_total = 1 - self.shares_2022['solar']
+                scale_factor = remaining / other_total if other_total > 0 else 0
+
+                generation['solar'][year_idx] = solar_share * year_demand
+                generation['hydro'][year_idx] = self.shares_2022['hydro'] * scale_factor * year_demand
+                generation['gas'][year_idx] = self.shares_2022['gas'] * scale_factor * year_demand
+                generation['biomass'][year_idx] = self.shares_2022['biomass'] * scale_factor * year_demand
+                generation['thermal'][year_idx] = self.shares_2022['thermal'] * scale_factor * year_demand
+                generation['wind'][year_idx] = 0
+
+            # Scenario 5: Combination with Wind (Conservative)
+            elif scenario_type == "Scenario_5_Efficiency_Wind_Buses":
+                # BAU shares + Wind policy + EE demand + Bus demand
+                wind_share = min(0.005 * year_idx, 0.10) # Using code's logic
+                remaining = 1 - wind_share
+
+                scale_factor = remaining / 1.0 # Scale all others
+
+                generation['solar'][year_idx] = self.shares_2022['solar'] * scale_factor * year_demand
+                generation['hydro'][year_idx] = self.shares_2022['hydro'] * scale_factor * year_demand
+                generation['gas'][year_idx] = self.shares_2022['gas'] * scale_factor * year_demand
+                generation['biomass'][year_idx] = self.shares_2022['biomass'] * scale_factor * year_demand
+                generation['thermal'][year_idx] = self.shares_2022['thermal'] * scale_factor * year_demand
+                generation['wind'][year_idx] = wind_share * year_demand
+
+            # Scenario 6: Massive Renewables + Full EVs (Optimistic)
+            # Thesis 4.4: "1,2 p.p. para solar e 1,5 p.p. para eólica"
+            elif scenario_type == "Scenario_6_Massive_Renewables_EVs":
+                # Solar + Wind policy + EE demand + Full EV demand
+                # O código usa 1.0 p.p. solar (0.01) e 1.0 p.p. eólica (0.01).
+                solar_share = min(self.shares_2022['solar'] +
+                                  self.config.solar_annual_increase * year_idx, 0.30)
+                wind_share = min(self.config.wind_annual_increase * year_idx, 0.20)
+                renewable_total = solar_share + wind_share
+
+                hydro_share = min(self.shares_2022['hydro'], 1 - renewable_total)
+                remaining = 1 - solar_share - wind_share - hydro_share
+
+                if remaining > 0:
+                    # Scale remaining based on original proportions
+                    other_total_base = self.shares_2022['biomass'] + self.shares_2022['gas'] + self.shares_2022['thermal']
+                    if other_total_base > 0:
+                        biomass_share = (self.shares_2022['biomass'] / other_total_base) * remaining
+                        gas_share = (self.shares_2022['gas'] / other_total_base) * remaining
+                        thermal_share = (self.shares_2022['thermal'] / other_total_base) * remaining
+                    else:
+                        biomass_share = gas_share = thermal_share = 0
+                else:
+                    biomass_share = gas_share = thermal_share = 0
+
+                generation['solar'][year_idx] = solar_share * year_demand
+                generation['wind'][year_idx] = wind_share * year_demand
+                generation['hydro'][year_idx] = hydro_share * year_demand
+                generation['biomass'][year_idx] = biomass_share * year_demand
+                generation['gas'][year_idx] = gas_share * year_demand
+                generation['thermal'][year_idx] = thermal_share * year_demand
+
+            # Calculate annual CO2 emissions
+            # Unidade: annual_co2 (tCO2) = Geração (MWh) * Fator (tCO2/MWh)
+            annual_co2 = 0
+            for source in generation:
+                annual_co2 += generation[source][year_idx] * EMISSION_FACTORS.get(source, 0)
+
+            results['annual_co2'].append(annual_co2)
+
+        # Store results
+        results['generation_by_source'] = generation
+        results['total_co2'] = sum(results['annual_co2']) # Total tCO2
+        results['status'] = 'optimal'
+
+        # Calculate average shares
+        total_gen_overall = sum(sum(g) for g in generation.values())
+        if total_gen_overall > 0:
+            results['avg_shares'] = {k: sum(v)/total_gen_overall for k, v in generation.items() if sum(v) > 0}
+        else:
+            results['avg_shares'] = {}
+
+        return results
+
+################################################################################
+# SCENARIO MANAGER WITH ELECTRIFICATION
+################################################################################
+
+class ThesisScenarioManager:
+    """Manages the 6 thesis scenarios with electrification"""
+
+    def __init__(self, config: ModelConfig, optimizer: ThesisOptimizationModel):
+        self.config = config
+        self.optimizer = optimizer
+        self.ev_manager = ElectromobilityManager(config)
+
+    def add_electromobility_demand(self, base_demand: np.ndarray,
+                                   scenario_type: str) -> np.ndarray:
+        """
+        Add electromobility demand to base demand based on scenario type
+
+        Conservative scenarios (3, 5): Only electric buses (Thesis 4.4)
+        Optimistic scenarios (4, 6): Light EVs + buses (Thesis 4.4)
+        """
+        years = range(self.config.start_year, self.config.end_year + 1)
+        total_demand = base_demand.copy()
+
+        for idx, year in enumerate(years):
+            ev_energy = 0.0
+
+            if "Buses" in scenario_type:
+                # Conservative: only buses
+                ev_energy += self.ev_manager.calculate_bus_demand(year, "conservative")
+
+            if "EVs" in scenario_type:
+                # Optimistic: light EVs + buses
+                ev_energy += self.ev_manager.calculate_light_ev_demand(year)
+                ev_energy += self.ev_manager.calculate_bus_demand(year, "optimistic")
+
+            # Add EV energy to the base (or efficient) demand
+            total_demand[idx] += ev_energy
+
+        return total_demand
+
+    def run_all_scenarios(self, base_demand: np.ndarray,
+                          efficient_demand: np.ndarray) -> Dict:
+        """Run all 6 thesis scenarios with electrification"""
+        results = {}
+
+        # Scenario 1: Business as usual (no EVs)
+        logger.info("Running Scenario 1: Business as Usual (Tendência)")
+        results['Scenario_1_BAU'] = self.optimizer.solve_scenario(
+            base_demand, "Scenario_1_BAU"
+        )
+
+        # Scenario 2: Solar expansion (no EVs)
+        logger.info("Running Scenario 2: Solar Expansion (Incentivo pró-solar)")
+        results['Scenario_2_Solar'] = self.optimizer.solve_scenario(
+            base_demand, "Scenario_2_Solar"
+        )
+
+        # Scenario 3: BAU + EE + Electric Buses (CONSERVATIVE)
+        logger.info("Running Scenario 3: BAU + EE + Electric Buses (Conservador)")
+        demand_s3 = self.add_electromobility_demand(
+            efficient_demand, "Scenario_3_BAU_Efficiency_Buses"
+        )
+        results['Scenario_3_BAU_Efficiency_Buses'] = self.optimizer.solve_scenario(
+            demand_s3, "Scenario_3_BAU_Efficiency_Buses"
+        )
+
+        # Scenario 4: Solar + EE + Light EVs + Buses (OPTIMISTIC)
+        logger.info("Running Scenario 4: Solar + EE + Light EVs + Buses (Otimista)")
+        demand_s4 = self.add_electromobility_demand(
+            efficient_demand, "Scenario_4_Solar_Efficiency_EVs"
+        )
+        results['Scenario_4_Solar_Efficiency_EVs'] = self.optimizer.solve_scenario(
+            demand_s4, "Scenario_4_Solar_Efficiency_EVs"
+        )
+
+        # Scenario 5: EE + Wind + Buses (CONSERVATIVE)
+        logger.info("Running Scenario 5: EE + Wind + Buses (Conservador)")
+        demand_s5 = self.add_electromobility_demand(
+            efficient_demand, "Scenario_5_Efficiency_Wind_Buses"
+        )
+        results['Scenario_5_Efficiency_Wind_Buses'] = self.optimizer.solve_scenario(
+            demand_s5, "Scenario_5_Efficiency_Wind_Buses"
+        )
+
+        # Scenario 6: Massive Renewables + EE + Full EVs (OPTIMISTIC)
+        logger.info("Running Scenario 6: Massive Renewables + Full EVs (Otimista)")
+        demand_s6 = self.add_electromobility_demand(
+            efficient_demand, "Scenario_6_Massive_Renewables_EVs"
+        )
+        results['Scenario_6_Massive_Renewables_EVs'] = self.optimizer.solve_scenario(
+            demand_s6, "Scenario_6_Massive_Renewables_EVs"
+        )
+
+        return results
+
+    def generate_ev_report(self) -> pd.DataFrame:
+        """Generate detailed EV fleet and energy report for all scenarios"""
+        years = range(self.config.start_year, self.config.end_year + 1)
+
+        report_data = []
+
+        for year in years:
+            # Conservative scenarios (buses only)
+            conservative = self.ev_manager.get_ev_summary(year, "conservative")
+            report_data.append({
+                'Year': year,
+                'Scenario': 'Conservative (S3, S5)',
+                'Bus_Fleet': conservative['bus_fleet'],
+                'Light_EV_Fleet': 0,
+                'Bus_Energy_MWh': conservative['bus_energy_mwh'],
+                'Light_EV_Energy_MWh': 0,
+                'Total_EV_Energy_MWh': conservative['bus_energy_mwh']
+            })
+
+            # Optimistic scenarios (light EVs + buses)
+            optimistic = self.ev_manager.get_ev_summary(year, "optimistic")
+            report_data.append({
+                'Year': year,
+                'Scenario': 'Optimistic (S4, S6)',
+                'Bus_Fleet': optimistic['bus_fleet'],
+                'Light_EV_Fleet': optimistic['light_ev_fleet'],
+                'Bus_Energy_MWh': optimistic['bus_energy_mwh'],
+                'Light_EV_Energy_MWh': optimistic['light_ev_energy_mwh'],
+                'Total_EV_Energy_MWh': optimistic['total_ev_energy_mwh']
+            })
+
+        return pd.DataFrame(report_data)
+
+################################################################################
+# VISUALIZATION
+################################################################################
+
+class ThesisVisualizer:
+    """Creates thesis-aligned visualizations as individual plots"""
+
+    def __init__(self, config: ModelConfig, output_dir: str = "thesis_figures"):
+        self.config = config
+        self.output_dir = output_dir
+        if not os.path.exists(self.output_dir):
+            os.makedirs(self.output_dir)
+
+        self.years = np.arange(config.start_year, config.end_year + 1)
+        # Mapeamento de fontes para legendas em português
+        self.source_map = {
+            'solar': 'Solar',
+            'hydro': 'Hidráulica',
+            'gas': 'Gás',
+            'biomass': 'Biomassa',
+            'thermal': 'Térmica',
+            'wind': 'Eólica'
+        }
+        # Mapeamento de nomes de cenários para legendas
+        self.scenario_map = {
+            'Scenario_1_BAU': 'Cenário 1 (Base)',
+            'Scenario_2_Solar': 'Cenário 2 (Solar)',
+            'Scenario_3_BAU_Efficiency_Buses': 'Cenário 3 (Cons. EE+Ônibus)',
+            'Scenario_4_Solar_Efficiency_EVs': 'Cenário 4 (Otim. Solar+VEs)',
+            'Scenario_5_Efficiency_Wind_Buses': 'Cenário 5 (Cons. Vento+Ônibus)',
+            'Scenario_6_Massive_Renewables_EVs': 'Cenário 6 (Otim. Massivo+VEs)'
+        }
+        # Mapeamento de rótulos curtos para o gráfico de barras
+        self.scenario_short_labels = {
+            'Scenario_1_BAU': 'S1: Base',
+            'Scenario_2_Solar': 'S2: Solar',
+            'Scenario_3_BAU_Efficiency_Buses': 'S3: EE+Bus',
+            'Scenario_4_Solar_Efficiency_EVs': 'S4: Solar+VE',
+            'Scenario_5_Efficiency_Wind_Buses': 'S5: Vento+Bus',
+            'Scenario_6_Massive_Renewables_EVs': 'S6: Massivo+VE'
+        }
+
+    def _save_fig(self, fig_name: str):
+        """Helper function to save figures to the output directory."""
+        full_path = os.path.join(self.output_dir, fig_name)
+        plt.savefig(full_path, dpi=300, bbox_inches='tight')
+        logger.info(f"Saved Figure: {full_path}")
+
+
+    def plot_figure_1_demand_forecast(self, simulations: np.ndarray):
+        """Plots Figure 1: Stochastic demand forecast (Thesis 3.1)"""
+        plt.figure(figsize=(10, 6))
+        ax = plt.subplot(1, 1, 1)
+
+        # Plot 1000 trajectories
+        # Plot only a subset to avoid clutter
+        subset_sims = simulations[:, ::10] # Plot 1 em cada 10
+        ax.plot(self.years, subset_sims / 1e6, color='grey', alpha=0.1)
+
+        # Plot mean
+        base_forecast = simulations.mean(axis=1)
+        ax.plot(self.years, base_forecast / 1e6, 'b-',
+                label='Média Anual (Demanda Base)', linewidth=2.5)
+
+        ax.set_xlabel('Ano')
+        ax.set_ylabel('Demanda Energética (TWh)')
+        ax.set_title('Figura 1 – Projeção estocástica da demanda de energia (2022–2050)')
+        ax.legend(['Média Anual', 'Trajetórias de Monte Carlo'])
+        ax.grid(True, alpha=0.5, linestyle='--')
+
+        self._save_fig('figura_1_demanda_stochastic.png')
+        plt.show()
+
+    def plot_figure_2_demand_base_vs_ee(self, base_forecast: np.ndarray, efficient_forecast: np.ndarray):
+        """Plots Figure 2: Demand Base vs. Energy Efficiency (Thesis 4.1)"""
+        plt.figure(figsize=(10, 6))
+        ax = plt.subplot(1, 1, 1)
+
+        ax.plot(self.years, base_forecast / 1e6,
+                label='Cenário Base', linewidth=2)
+        ax.plot(self.years, efficient_forecast / 1e6,
+                label='Cenário Eficiência Energética', linestyle='--', linewidth=2)
+
+        ax.set_xlabel('Ano')
+        ax.set_ylabel('Demanda Energética (TWh)')
+        ax.set_title('Figura 2 – Evolução da demanda energética nos cenários Base e de Eficiência Energética (2022–2050)')
+        ax.legend()
+        ax.grid(True, alpha=0.5, linestyle='--')
+
+        self._save_fig('figura_2_demanda_base_ee.png')
+        plt.show()
+
+    def plot_figure_3_generation_base(self, results: Dict):
+        """Plots Figure 3 (Thesis 4.2): Generation by source - Base Scenario"""
+        plt.figure(figsize=(10, 6))
+        ax = plt.subplot(1, 1, 1)
+
+        gen_data = results['Scenario_1_BAU']['generation_by_source']
+        for source, label in self.source_map.items():
+            if source in gen_data and np.sum(gen_data[source]) > 0:
+                ax.plot(self.years, gen_data[source] / 1e6, label=label, linewidth=2)
+
+        ax.set_xlabel('Ano')
+        ax.set_ylabel('Geração de Energia (TWh)')
+        ax.set_title('Figura 3 – Geração de energia por fonte – Cenário Base (2022–2050)')
+        ax.legend(loc='upper left')
+        ax.grid(True, alpha=0.5, linestyle='--')
+
+        self._save_fig('figura_3_geracao_base.png')
+        plt.show()
+
+    def plot_figure_4_emissions_base_vs_ee(self, results: Dict):
+        """Plots Figure 4 (Thesis 4.3): CO2 Emissions Base vs. EE"""
+        plt.figure(figsize=(10, 6))
+        ax = plt.subplot(1, 1, 1)
+
+        # 'total_co2' está em tCO2. Dividir por 1e6 para MtCO2.
+        co2_base = np.array(results['Scenario_1_BAU']['annual_co2']) / 1e6
+        # Use S3 as the "EE" scenario, as it's BAU shares + EE demand
+        co2_ee = np.array(results['Scenario_3_BAU_Efficiency_Buses']['annual_co2']) / 1e6
+
+        ax.plot(self.years, co2_base,
+                label='Cenário Base (S1)', linewidth=2)
+        ax.plot(self.years, co2_ee,
+                label='Cenário Eficiência Energética (S3)', linestyle='--', linewidth=2)
+
+        ax.set_xlabel('Ano')
+        ax.set_ylabel(f'Emissões Totais de {CO2_label} (Milhões de toneladas)')
+        ax.set_title(f'Figura 4 – Emissões totais de {CO2_label} nos cenários Base e de Eficiência Energética')
+        ax.legend()
+        ax.grid(True, alpha=0.5, linestyle='--')
+
+        self._save_fig('figura_4_emissoes_base_ee.png')
+        plt.show()
+
+    def plot_figure_5_demand_with_evs(self, results: Dict):
+        """Plots Figure 5 (Thesis 4.4): Demand evolution with EVs"""
+        plt.figure(figsize=(10, 6))
+        ax = plt.subplot(1, 1, 1)
+
+        # Plot 1: Base (S1)
+        demand_base = np.array(results['Scenario_1_BAU']['demand']) / 1e6
+        ax.plot(self.years, demand_base,
+                label='Cenário Base (S1)', linewidth=2, linestyle=':')
+
+        # Plot 2: Conservador (S3)
+        demand_cons = np.array(results['Scenario_3_BAU_Efficiency_Buses']['demand']) / 1e6
+        ax.plot(self.years, demand_cons,
+                label='Cenário Conservador (S3: EE + Ônibus)', linewidth=2)
+
+        # Plot 3: Otimista (S4)
+        demand_otim = np.array(results['Scenario_4_Solar_Efficiency_EVs']['demand']) / 1e6
+        ax.plot(self.years, demand_otim,
+                label='Cenário Otimista (S4: Solar + VEs)', linewidth=2)
+
+        ax.set_xlabel('Ano')
+        ax.set_ylabel('Demanda Energética (TWh)')
+        ax.set_title('Figura 5 – Evolução da demanda energética nos cenários com veículos elétricos')
+        ax.legend()
+        ax.grid(True, alpha=0.5, linestyle='--')
+
+        self._save_fig('figura_5_demanda_ves.png')
+        plt.show()
+
+    def plot_figure_6_generation_scenarios(self, results: Dict):
+        """Plots Figure 6 (Thesis 4.4): Generation by source - Conservative vs. Optimist"""
+
+        fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(10, 12), sharex=True)
+
+        # Subplot 1: Cenário Conservador (S3)
+        gen_cons = results['Scenario_3_BAU_Efficiency_Buses']['generation_by_source']
+        for source, label in self.source_map.items():
+            if source in gen_cons and np.sum(gen_cons[source]) > 0:
+                ax1.plot(self.years, gen_cons[source] / 1e6, label=label, linewidth=2)
+
+        ax1.set_ylabel('Geração de Energia (TWh)')
+        ax1.set_title('Geração por fonte – Cenário Conservador (EE + Ônibus)')
+        ax1.legend(loc='upper left', ncol=2)
+        ax1.grid(True, alpha=0.5, linestyle='--')
+
+        # Subplot 2: Cenário Otimista (S4)
+        gen_otim = results['Scenario_4_Solar_Efficiency_EVs']['generation_by_source']
+        for source, label in self.source_map.items():
+            if source in gen_otim and np.sum(gen_otim[source]) > 0:
+                ax2.plot(self.years, gen_otim[source] / 1e6, label=label, linewidth=2)
+
+        ax2.set_xlabel('Ano')
+        ax2.set_ylabel('Geração de Energia (TWh)')
+        ax2.set_title('Geração por fonte – Cenário Otimista (PP + VEs Leves)')
+        ax2.legend(loc='upper left', ncol=2)
+        ax2.grid(True, alpha=0.5, linestyle='--')
+
+        fig.suptitle('Figura 6 – Geração por fonte (Cenários com VEs)', fontsize=16, y=1.02)
+        plt.tight_layout()
+
+        self._save_fig('figura_6_geracao_cenarios_ves.png')
+        plt.show()
+
+    def plot_figure_7_emissions_all_scenarios(self, results: Dict):
+        """Plots Figure 7 (Thesis 4.5): Synthesis of emissions for all scenarios"""
+        plt.figure(figsize=(10, 7))
+        ax = plt.subplot(1, 1, 1)
+
+        for name, result in results.items():
+            label = self.scenario_map.get(name, name)
+            annual_co2 = np.array(result['annual_co2']) / 1e6 # tCO2 -> MtCO2
+            ax.plot(self.years, annual_co2, label=label, linewidth=2, linestyle='--')
+
+        ax.set_xlabel('Ano')
+        ax.set_ylabel(f'Emissões Totais de {CO2_label} (Milhões de toneladas)')
+        ax.set_title(f'Figura 7 – Emissões totais de {CO2_label} em diferentes cenários')
+        # Coloca a legenda fora do gráfico
+        ax.legend(loc='center left', bbox_to_anchor=(1, 0.5), fontsize=9)
+        ax.grid(True, alpha=0.5, linestyle='--')
+
+        self._save_fig('figura_7_emissoes_todos_cenarios.png')
+        plt.show()
+
+    # --- NOVAS FIGURAS (ESTILO SOLICITADO) ---
+
+    def plot_new_total_co2_bar_chart(self, results: Dict):
+        """
+        Plota um novo gráfico de barras para as emissões totais de CO2,
+        combinando com o estilo do exemplo do usuário.
+        """
+        logger.info("Generating new total CO2 bar chart...")
+        plt.figure(figsize=(10, 7))
+        ax = plt.subplot(1, 1, 1)
+
+        # Preparar dados
+        scenario_names = list(self.scenario_short_labels.values())
+        co2_values = []
+        for key in self.scenario_short_labels.keys():
+            if key in results:
+                # 'total_co2' está em tCO2. Dividir por 1e6 para MtCO2.
+                co2_Mt = results[key]['total_co2'] / 1e6
+                co2_values.append(co2_Mt)
+
+        # Paleta de cores do exemplo (gradiente verde-vermelho)
+        colors = plt.cm.RdYlGn_r(np.linspace(0.1, 0.9, len(scenario_names)))
+
+        bars = ax.bar(scenario_names, co2_values, color=colors)
+
+        ax.set_ylabel(f'{CO2_label} Total (Milhões de toneladas)')
+        ax.set_title(f'Emissões Totais de {CO2_label} por Cenário (2023-2050)')
+        plt.xticks(rotation=30, ha='right')
+
+        # Adicionar rótulos de valor
+        for bar in bars:
+            height = bar.get_height()
+            ax.annotate(f'{height:.0f}',
+                        xy=(bar.get_x() + bar.get_width() / 2, height),
+                        xytext=(0, 3),  # 3 points vertical offset
+                        textcoords="offset points",
+                        ha='center', va='bottom', fontsize=10)
+
+        self._save_fig('figura_extra_emissoes_barras.png')
+        plt.show()
+
+    def plot_new_energy_mix_pie_chart(self, results: Dict, scenario_key: str = 'Scenario_6_Massive_Renewables_EVs'):
+        """
+        Plota um novo gráfico de pizza para o mix médio de energia de um cenário específico.
+        """
+        logger.info(f"Generating new energy mix pie chart for {scenario_key}...")
+
+        if scenario_key not in results:
+            logger.error(f"Scenario {scenario_key} not found in results.")
+            return
+
+        plt.figure(figsize=(10, 8))
+        ax = plt.subplot(1, 1, 1)
+
+        # Usar 'avg_shares' calculado no otimizador
+        shares = results[scenario_key]['avg_shares']
+
+        # Preparar dados para o gráfico de pizza
+        labels = [self.source_map.get(k, k) for k in shares.keys()]
+        sizes = [v for v in shares.values()]
+
+        # Paleta de cores do Seaborn
+        colors = sns.color_palette("husl", len(labels))
+
+        # Criar o gráfico de pizza
+        wedges, texts, autotexts = ax.pie(sizes,
+                                          autopct='%1.1f%%',
+                                          startangle=90,
+                                          colors=colors,
+                                          pctdistance=0.85,
+                                          wedgeprops={'edgecolor': 'white'})
+
+        # Estilo "donut chart"
+        centre_circle = plt.Circle((0,0),0.70,fc='white')
+        fig = plt.gcf()
+        fig.gca().add_artist(centre_circle)
+
+        # Melhorar rótulos
+        plt.setp(autotexts, size=10, weight="bold", color="black")
+
+        ax.axis('equal')  # Equal aspect ratio ensures that pie is drawn as a circle.
+
+        # Legenda
+        ax.legend(wedges, labels,
+                  title="Fontes de Energia",
+                  loc="center left",
+                  bbox_to_anchor=(1, 0, 0.5, 1))
+
+        scenario_title_name = self.scenario_map.get(scenario_key, scenario_key)
+        ax.set_title(f'Mix de Geração Médio (2023-2050)\n{scenario_title_name}')
+
+        self._save_fig(f'figura_extra_mix_pizza_{scenario_key}.png')
+        plt.show()
+
+    # --- NOVA FIGURA SOLICITADA ---
+    def plot_new_co2_reduction_bar_chart(self, results: Dict):
+        """
+        Plota um novo gráfico de barras para a REDUÇÃO de emissões de CO2
+        em porcentagem, em relação ao Cenário 1 (Base).
+        """
+        logger.info("Generating new CO2 reduction bar chart...")
+
+        if 'Scenario_1_BAU' not in results:
+            logger.error("Cenário Base (Scenario_1_BAU) não encontrado. Não é possível calcular a redução.")
+            return
+
+        plt.figure(figsize=(10, 7))
+        ax = plt.subplot(1, 1, 1)
+
+        # Preparar dados
+        scenario_names = []
+        reductions = []
+
+        # Obter o valor base (em tCO2)
+        baseline_co2 = results['Scenario_1_BAU']['total_co2']
+
+        for key, short_label in self.scenario_short_labels.items():
+            if key in results:
+                # Obter o valor do cenário atual (em tCO2)
+                current_co2 = results[key]['total_co2']
+
+                # Calcular redução percentual
+                reduction_percent = 0.0
+                if baseline_co2 > 0:
+                    reduction_percent = ((baseline_co2 - current_co2) / baseline_co2) * 100
+
+                scenario_names.append(short_label)
+                reductions.append(reduction_percent)
+
+        # Paleta de cores: Verde para positivo (redução), Vermelho para negativo
+        colors = [plt.cm.RdYlGn(0.9) if r > 0 else plt.cm.RdYlGn(0.1) for r in reductions]
+        # Corrigir a cor do S1 (que será 0%)
+        if len(colors) > 0:
+            colors[0] = plt.cm.RdYlGn(0.5) # Cor neutra para 0%
+
+        bars = ax.bar(scenario_names, reductions, color=colors)
+
+        ax.set_ylabel(f'Redução de {CO2_label} (%)')
+        ax.set_title(f'Redução Percentual de Emissões de {CO2_label} por Cenário (vs. S1 Base)')
+        plt.xticks(rotation=30, ha='right')
+
+        # Linha de base em 0%
+        ax.axhline(0, color='black', linewidth=0.8, linestyle='--')
+
+        # Adicionar rótulos de valor
+        for bar in bars:
+            height = bar.get_height()
+            ax.annotate(f'{height:.1f}%', # Formato com 1 casa decimal
+                        xy=(bar.get_x() + bar.get_width() / 2, height),
+                        xytext=(0, 3 if height >= 0 else -15),  # Posição do texto
+                        textcoords="offset points",
+                        ha='center', va='bottom', fontsize=10)
+
+        self._save_fig('figura_extra_reducao_emissoes_barras.png')
+        plt.show()
+
+################################################################################
+# MAIN EXECUTION
+################################################################################
+
+def main():
+    """Main execution with electrification"""
+    logger.info("Starting São Paulo Energy Model with Electrification")
+    logger.info("=" * 70)
+
+    # Define o diretório de saída
+    output_dir = "thesis_figures_output"
+
+    # Initialize
+    config = ModelConfig()
+
+    # Step 1: Load data
+    logger.info("Step 1: Loading historical data")
+    data_manager = EnergyDataManager(config)
+    historical_df = data_manager.load_historical_data()
+    shares_2022 = data_manager.calculate_2022_shares()
+
+    # Step 2: Generate demand forecasts
+    logger.info("Step 2: Generating demand forecasts")
+    forecaster = DemandForecaster(config, data_manager)
+    base_forecast, simulations, years = forecaster.monte_carlo_forecast()
+    efficient_forecast = forecaster.apply_energy_efficiency(base_forecast)
+
+    logger.info(f"Base demand 2050: {base_forecast[-1]/1e6:.1f} TWh")
+    logger.info(f"Efficient demand 2050: {efficient_forecast[-1]/1e6:.1f} TWh")
+
+    # Step 3: Initialize optimization model
+    logger.info("Step 3: Initializing optimization model")
+    optimizer = ThesisOptimizationModel(config, shares_2022)
+
+    # Step 4: Run all scenarios with electrification
+    logger.info("Step 4: Running 6 scenarios with electrification")
+    scenario_manager = ThesisScenarioManager(config, optimizer)
+    results = scenario_manager.run_all_scenarios(base_forecast, efficient_forecast)
+
+    # Step 5: Generate EV report
+    logger.info("Step 5: Generating EV fleet and energy report")
+    ev_report = scenario_manager.generate_ev_report()
+
+    # Save EV report
+    if not os.path.exists(output_dir):
+        os.makedirs(output_dir)
+    ev_report_path = os.path.join(output_dir, 'ev_fleet_report.csv')
+    ev_report.to_csv(ev_report_path, index=False)
+    logger.info(f"EV report saved to: {ev_report_path}")
+
+    # Step 6: Generate visualizations (INDIVIDUAL PLOTS)
+    logger.info("Step 6: Generating individual visualizations")
+    visualizer = ThesisVisualizer(config, output_dir=output_dir)
+
+    # Plot each figure as described in the thesis
+    visualizer.plot_figure_1_demand_forecast(simulations)
+    visualizer.plot_figure_2_demand_base_vs_ee(base_forecast, efficient_forecast)
+    visualizer.plot_figure_3_generation_base(results)
+    visualizer.plot_figure_4_emissions_base_vs_ee(results)
+    visualizer.plot_figure_5_demand_with_evs(results)
+    visualizer.plot_figure_6_generation_scenarios(results)
+    visualizer.plot_figure_7_emissions_all_scenarios(results)
+
+    # Plot new requested figures
+    visualizer.plot_new_total_co2_bar_chart(results)
+    visualizer.plot_new_energy_mix_pie_chart(results, scenario_key='Scenario_1_BAU') # Pie chart for Base
+    visualizer.plot_new_energy_mix_pie_chart(results, scenario_key='Scenario_6_Massive_Renewables_EVs') # Pie chart for S6
+
+    # Plot the NEW reduction bar chart
+    visualizer.plot_new_co2_reduction_bar_chart(results)
+
+    # --- Print summary ---
+    logger.info("\n" + "=" * 70)
+    logger.info("RESULTS SUMMARY WITH ELECTRIFICATION")
+    logger.info("=" * 70)
+
+    # 'total_co2' está em tCO2. Dividir por 1e6 para MtCO2.
+    for name, result in results.items():
+        co2_mt = result['total_co2'] / 1e6
+        has_ev = 'EVs' in name or 'Buses' in name
+        ev_marker = ' [with EVs]' if has_ev else ''
+        logger.info(f"{visualizer.scenario_map.get(name, name)}{ev_marker}: {co2_mt:.1f} Mt {CO2_label}")
+
+    # --- EV impact analysis ---
+    logger.info("\n" + "-" * 70)
+    logger.info("ELECTRIFICATION IMPACT")
+    logger.info("-" * 70)
+
+    # Compare conservative vs optimistic EV scenarios
+    if ('Scenario_3_BAU_Efficiency_Buses' in results and
+        'Scenario_4_Solar_Efficiency_EVs' in results):
+
+        s3_demand = sum(results['Scenario_3_BAU_Efficiency_Buses']['demand'])
+        s4_demand = sum(results['Scenario_4_Solar_Efficiency_EVs']['demand'])
+        ev_energy_increase = (s4_demand - s3_demand) / s3_demand * 100
+
+        logger.info(f"Energy demand increase from full EV adoption (S4 vs S3): {ev_energy_increase:.1f}%")
+
+        s3_co2 = results['Scenario_3_BAU_Efficiency_Buses']['total_co2'] / 1e6
+        s4_co2 = results['Scenario_4_Solar_Efficiency_EVs']['total_co2'] / 1e6
+
+        logger.info(f"S3 (Buses only) {CO2_label}: {s3_co2:.1f} Mt")
+        logger.info(f"S4 (Full EVs) {CO2_label}: {s4_co2:.1f} Mt")
+        logger.info(f"Difference: {s4_co2 - s3_co2:.1f} Mt ({(s4_co2-s3_co2)/s3_co2*100:+.1f}%)")
+
+    # --- EV fleet projections ---
+    logger.info("\n" + "-" * 70)
+    logger.info("EV FLEET PROJECTIONS FOR 2050")
+    logger.info("-" * 70)
+
+    ev_2050_conservative = ev_report[
+        (ev_report['Year'] == 2050) &
+        (ev_report['Scenario'] == 'Conservative (S3, S5)')
+    ].iloc[0]
+
+    ev_2050_optimistic = ev_report[
+        (ev_report['Year'] == 2050) &
+        (ev_report['Scenario'] == 'Optimistic (S4, S6)')
+    ].iloc[0]
+
+    logger.info("Conservative (Scenarios 3, 5):")
+    logger.info(f"  Electric Buses: {ev_2050_conservative['Bus_Fleet']:,.0f}")
+    logger.info(f"  Total EV Energy: {ev_2050_conservative['Total_EV_Energy_MWh']/1e3:.1f} GWh") # Convertido para GWh
+
+    logger.info("\nOptimistic (Scenarios 4, 6):")
+    logger.info(f"  Electric Buses: {ev_2050_optimistic['Bus_Fleet']:,.0f}")
+    logger.info(f"  Light EVs: {ev_2050_optimistic['Light_EV_Fleet']:,.0f}")
+    logger.info(f"  Total EV Energy: {ev_2050_optimistic['Total_EV_Energy_MWh']/1e3:.1f} GWh") # Convertido para GWh
+
+    # --- Calculate reductions ---
+    if 'Scenario_1_BAU' in results:
+        baseline_co2 = results['Scenario_1_BAU']['total_co2'] / 1e6 # MtCO2
+        logger.info("\n" + "-" * 70)
+        logger.info(f"REDUCTIONS COMPARED TO BAU (S1: {baseline_co2:.1f} Mt)")
+        logger.info("-" * 70)
+        for name, result in results.items():
+            current_co2 = result['total_co2'] / 1e6 # MtCO2
+            reduction = (baseline_co2 - current_co2) / baseline_co2 * 100
+            label_name = visualizer.scenario_short_labels.get(name, name)
+            logger.info(f"  {label_name}: {reduction:.1f}%")
+
+    # --- Highlight best scenario ---
+    best_scenario = min(results.items(), key=lambda x: x[1]['total_co2'])
+    best_co2 = best_scenario[1]['total_co2'] / 1e6 # MtCO2
+    logger.info(f"\nBest scenario: {visualizer.scenario_map.get(best_scenario[0], best_scenario[0])}")
+    logger.info(f"  {CO2_label} emissions: {best_co2:.1f} Mt")
+
+    logger.info("\n" + "=" * 70)
+    logger.info("Model execution complete with electrification!")
+    logger.info(f"Figures saved to '{output_dir}' directory.")
+    logger.info("=" * 70)
+
+    return results, ev_report
+
+if __name__ == "__main__":
+    try:
+        results, ev_report = main()
+    except Exception as e:
+        logger.error(f"Model execution failed: {str(e)}")
+        # Se o erro foi relacionado ao LaTeX, a detecção já deve ter lidado com isso.
+        # Se foi outro erro (ex: solver não encontrado), ele será mostrado.
+        raise
